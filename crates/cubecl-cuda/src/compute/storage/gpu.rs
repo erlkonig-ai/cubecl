@@ -259,6 +259,23 @@ impl ComputeStorage for GpuStorage {
         host_stall_trace::finish(span, || format!("success={}", ptr.is_ok()));
         let (ptr, kind) = match ptr {
             Ok(ptr) => (ptr, AllocationKind::Async),
+            Err(error)
+                if crate::memory_pool::REQUIRE_ASYNC
+                    .load(core::sync::atomic::Ordering::Acquire) =>
+            {
+                return Err(match error {
+                    DriverError(cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY) => {
+                        IoError::BufferTooBig {
+                            size,
+                            backtrace: BackTrace::capture(),
+                        }
+                    }
+                    other => IoError::Unknown {
+                        description: format!("bounded CUDA pool declined {size} bytes: {other}"),
+                        backtrace: BackTrace::capture(),
+                    },
+                });
+            }
             Err(_) => unsafe {
                 eprintln!(
                     "[graph-trace] malloc_async FAILED for {size} bytes -- falling back to the \

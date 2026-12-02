@@ -1,0 +1,74 @@
+//! An optional cap on CubeCL's CUDA allocations in a dedicated process.
+//! The cap covers only the driver's stream-ordered allocation pool.
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
+use cudarc::driver::{DriverError, result, sys};
+
+static POOL_OWNER: Mutex<()> = Mutex::new(());
+pub(crate) static REQUIRE_ASYNC: AtomicBool = AtomicBool::new(false);
+
+/// A bounded CUDA pool for device zero. Install before constructing any
+/// CubeCL device and keep it through the last tensor allocated from it.
+pub struct BoundedDevicePool {
+    device: sys::CUdevice,
+    pool: sys::CUmemoryPool,
+    previous: sys::CUmemoryPool,
+    _owner: MutexGuard<'static, ()>,
+}
+
+impl BoundedDevicePool {
+    pub fn install(limit: NonZeroU64) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let owner = POOL_OWNER
+            .try_lock()
+            .map_err(|_| std::io::Error::other("a bounded CUDA pool is already active"))?;
+        result::init()?;
+        let device = result::device::get(0)?;
+        // CUDA requires the reserved bytes and unspecified fields to be zero.
+        let mut props: sys::CUmemPoolProps = unsafe { std::mem::zeroed() };
+        props.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+        props.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
+        props.location.__bindgen_anon_1.id = device;
+        props.maxSize = limit.get() as _;
+        // The driver returned this device and created both pool handles.
+        let previous = unsafe { result::device::get_mem_pool(device)? };
+        let pool = unsafe { result::mem_pool::create(&props)? };
+        if let Err(error) = unsafe { result::device::set_mem_pool(device, pool) } {
+            let _ = unsafe { result::mem_pool::destroy(pool) };
+            return Err(error.into());
+        }
+        REQUIRE_ASYNC.store(true, Ordering::Release);
+        Ok(Self {
+            device,
+            pool,
+            previous,
+            _owner: owner,
+        })
+    }
+
+    /// The driver's high-water mark for bytes reserved by this pool.
+    pub fn reserved_peak(&self) -> Result<u64, DriverError> {
+        let mut peak = 0u64;
+        // The reserved high-water attribute is a u64 written by the driver.
+        unsafe {
+            result::mem_pool::get_attribute(
+                self.pool,
+                sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH,
+                (&mut peak as *mut u64).cast(),
+            )?;
+        }
+        Ok(peak)
+    }
+}
+
+impl Drop for BoundedDevicePool {
+    fn drop(&mut self) {
+        // Preserve the strict allocation path if CUDA could not restore the
+        // earlier pool. A failed cleanup must never re-enable fallbacks.
+        if unsafe { result::device::set_mem_pool(self.device, self.previous) }.is_ok() {
+            REQUIRE_ASYNC.store(false, Ordering::Release);
+            let _ = unsafe { result::mem_pool::destroy(self.pool) };
+        }
+    }
+}
