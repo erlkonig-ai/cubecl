@@ -19,6 +19,16 @@ pub struct BoundedDevicePool {
 }
 
 impl BoundedDevicePool {
+    #[cfg(not(cuda_12020))]
+    pub fn install(_limit: NonZeroU64) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "a bounded CUDA pool requires the maxSize property introduced in CUDA 12.2",
+        )
+        .into())
+    }
+
+    #[cfg(cuda_12020)]
     pub fn install(limit: NonZeroU64) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let owner = POOL_OWNER
             .try_lock()
@@ -29,8 +39,15 @@ impl BoundedDevicePool {
         let mut props: sys::CUmemPoolProps = unsafe { std::mem::zeroed() };
         props.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
         props.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
-        props.location.__bindgen_anon_1.id = device;
-        props.maxSize = limit.get() as _;
+        #[cfg(cuda_13020)]
+        {
+            props.location.__bindgen_anon_1.id = device;
+        }
+        #[cfg(not(cuda_13020))]
+        {
+            props.location.id = device;
+        }
+        props.maxSize = usize::try_from(limit.get())?;
         // The driver returned this device and created both pool handles.
         let previous = unsafe { result::device::get_mem_pool(device)? };
         let pool = unsafe { result::mem_pool::create(&props)? };
