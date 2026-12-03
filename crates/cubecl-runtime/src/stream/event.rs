@@ -187,6 +187,11 @@ impl<'a, B: EventStreamBackend> Drop for ResolvedStreams<'a, B> {
 }
 
 impl<B: EventStreamBackend> MultiStream<B> {
+    /// Visit existing backend streams, including the garbage-collection stream.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut B::Stream> {
+        self.streams.iter_mut().map(|stream| &mut stream.stream)
+    }
+
     /// Creates an empty multi-stream.
     pub fn new(logger: Arc<ServerLogger>, backend: B, max_streams: u8) -> Self {
         let wrapper = EventStreamBackendWrapper { backend };

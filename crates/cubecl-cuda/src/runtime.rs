@@ -46,6 +46,9 @@ pub struct CudaRuntime;
 
 impl DeviceService for CudaServer {
     fn init(device_id: cubecl_common::device::DeviceId) -> Self {
+        // Freeze the optional upload policy before exposing this server or
+        // accepting any producer copies. Unprovisioned clients stay async.
+        let host_upload_limit = crate::host_upload::initialize();
         let mut options = RuntimeOptions::default();
         // CUBECL_MEMORY_CONFIG selects the allocation strategy without a
         // rebuild. `exclusive` gives each allocation its own page;
@@ -321,10 +324,14 @@ impl DeviceService for CudaServer {
         register_mma_features(supported_mma_combinations, &mut device_props);
         register_scaled_mma_features(supported_scaled_mma_combinations, &mut device_props);
 
-        let cuda_ctx = CudaContext::new(comp_opts, device_props.clone(), ctx, arch);
+        let mut cuda_ctx = CudaContext::new(comp_opts, device_props.clone(), ctx, arch);
+        if let Some(limit) = host_upload_limit {
+            cuda_ctx.host_upload_budget.begin(limit).expect("new upload budget");
+        }
         let logger = Arc::new(ServerLogger::default());
         let policy = PitchedMemoryLayoutPolicy::new(device_props.memory.alignment as usize);
         let utilities = ServerUtilities::new(device_props, logger, (), policy);
+        utilities.bounded_host_uploads.store(host_upload_limit.is_some(), core::sync::atomic::Ordering::Release);
 
         CudaServer::new(
             cuda_ctx,

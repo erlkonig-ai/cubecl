@@ -95,6 +95,11 @@ impl<F: StreamFactory> StreamPool<F> {
     pub fn stream_index(&mut self, id: &StreamId) -> usize {
         stream_index(id, self.max_streams)
     }
+
+    /// Visit existing streams without creating any new stream.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut F::Stream> {
+        self.streams.iter_mut().filter_map(Option::as_mut)
+    }
 }
 
 /// Maps a stream ID to an index within the pool's capacity using modulo arithmetic.

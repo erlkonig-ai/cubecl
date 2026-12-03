@@ -419,3 +419,7 @@ mod tests {
         assert!(queue.staged.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "upload_tests.rs"]
+mod upload_tests;

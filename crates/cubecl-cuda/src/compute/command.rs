@@ -44,6 +44,13 @@ use std::{ffi::c_void, ops::DerefMut, sync::Arc};
 const PINNED_STAGING_MIN: usize = 256 * 1024;
 const PINNED_STAGING_MAX: usize = 128 * 1024 * 1024;
 
+fn upload_io_error(error: ServerError) -> IoError {
+    IoError::Unknown {
+        description: format!("bounded host upload: {error}"),
+        backtrace: BackTrace::capture(),
+    }
+}
+
 /// Whether to use it at all. Default OFF: on GB10 the pinned pool measured
 /// SLOWER than the pageable path it replaces (see `inkling_expert_probe`), and
 /// a switch keeps both lanes runnable from one binary instead of one build.
@@ -415,6 +422,16 @@ impl<'a> Command<'a> {
         tracing::instrument(level = "trace", skip(self, descriptor, data))
     )]
     pub fn write_to_gpu(&mut self, descriptor: CopyDescriptor, data: Bytes) -> Result<(), IoError> {
+        let bounded = self.ctx.host_upload_budget.is_active();
+        if bounded {
+            self.ctx.host_upload_budget.admit(data.capacity()).map_err(upload_io_error)?;
+            if self.streams.current().capturing || crate::compute::CAPTURE_OPEN.load(core::sync::atomic::Ordering::Relaxed) {
+                return Err(upload_io_error(cubecl_runtime::memory_management::upload::error("bounded upload during graph capture")));
+            }
+            if matches!(data.property(), AllocationProperty::File) {
+                return Err(upload_io_error(cubecl_runtime::memory_management::upload::error("bounded upload requires an admitted owned source")));
+            }
+        }
         let CopyDescriptor {
             handle,
             shape,
@@ -445,7 +462,7 @@ impl<'a> Command<'a> {
             // and an ASYNCHRONOUS transfer — strictly cheaper above the size
             // where the copy is not itself the cost.
             AllocationProperty::Native | AllocationProperty::Other
-                if pinned_staging_enabled()
+                if !bounded && pinned_staging_enabled()
                     && (PINNED_STAGING_MIN..=PINNED_STAGING_MAX).contains(&size) =>
             {
                 match self.reserve_pinned(size, None) {
@@ -465,7 +482,7 @@ impl<'a> Command<'a> {
         // SAFETY: `resource.ptr` is a valid GPU allocation, `data` is a valid host buffer,
         // and `current.sys` is an initialized CUDA stream. The shape/strides have been
         // validated above to be pitched row-major.
-        unsafe {
+        let uploaded = unsafe {
             write_to_gpu(
                 &shape,
                 &strides,
@@ -474,7 +491,23 @@ impl<'a> Command<'a> {
                 resource.ptr,
                 current.sys,
             )
-        }?;
+        };
+
+        if bounded {
+            // Even a failed driver call may have submitted part of a copy.
+            // Keep the source before returning any error; never manufacture
+            // completion by dropping it. No second pinned copy is made here.
+            current.drop_queue.push(data);
+            let completed = uploaded.map_err(ServerError::from).and_then(|()| {
+                current.drop_queue.flush(|| Fence::new(current.sys))?;
+                current.drop_queue.flush(|| Fence::new(current.sys))
+            });
+            if completed.is_err() {
+                self.ctx.host_upload_budget.fail();
+            }
+            return completed.map_err(upload_io_error);
+        }
+        uploaded?;
 
         // A copy recorded into a graph has not happened yet, and its node holds
         // this buffer's host ADDRESS. Returning it to the pinned pool when the
@@ -511,14 +544,25 @@ impl<'a> Command<'a> {
     /// * `Ok(Handle)` - A handle to the newly allocated and populated GPU memory.
     /// * `Err(IoError)` - If the allocation or data copy fails.
     pub fn create_with_data(&mut self, data: &[u8]) -> Result<Handle, IoError> {
-        let mut staging =
-            self.reserve_pinned(data.len(), None)
+        let staging = if self.ctx.host_upload_budget.is_active() {
+            let capacity = cubecl_runtime::memory_management::upload::copied_capacity(data.len())
+                .map_err(upload_io_error)?;
+            self.ctx.host_upload_budget.admit(capacity).map_err(upload_io_error)?;
+            if self.streams.current().capturing || crate::compute::CAPTURE_OPEN.load(core::sync::atomic::Ordering::Relaxed) {
+                return Err(upload_io_error(cubecl_runtime::memory_management::upload::error("bounded upload during graph capture")));
+            }
+            let mut owned = Bytes::from_elems(Vec::<u8>::new());
+            owned.extend_from_byte_slice(data);
+            owned
+        } else {
+            let mut staging = self.reserve_pinned(data.len(), None)
                 .ok_or_else(|| IoError::Unknown {
                     backtrace: BackTrace::capture(),
                     description: "Unable to reserve pinned memory".into(),
                 })?;
-
-        staging.copy_from_slice(data);
+            staging.copy_from_slice(data);
+            staging
+        };
 
         let handle = self.empty(staging.len() as u64)?;
 

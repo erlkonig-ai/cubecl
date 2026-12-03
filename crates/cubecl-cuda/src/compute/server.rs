@@ -901,6 +901,31 @@ impl ComputeServer for CudaServer {
         }
     }
 
+    fn host_upload_budget(&mut self) -> Option<&mut cubecl_runtime::memory_management::upload::HostUploadBudget> {
+        Some(&mut self.ctx.host_upload_budget)
+    }
+
+    fn prepare_host_upload(&mut self, bytes: usize, stream_id: StreamId) -> Result<(), ServerError> {
+        if self.ctx.host_upload_budget.is_active() {
+            if crate::compute::CAPTURE_OPEN.load(core::sync::atomic::Ordering::Relaxed) {
+                return Err(cubecl_runtime::memory_management::upload::error("bounded host upload during graph capture"));
+            }
+            let mut command = self.command_no_inputs(stream_id, StreamErrorMode { ignore: false, flush: true })?;
+            if command.streams.current().capturing {
+                return Err(cubecl_runtime::memory_management::upload::error("bounded host upload during graph capture"));
+            }
+        }
+        self.ctx.host_upload_budget.admit(bytes)
+    }
+
+    fn finish_host_uploads(&mut self) -> Result<usize, ServerError> {
+        if let Err(error) = self.drain_host_uploads() {
+            self.ctx.host_upload_budget.fail();
+            return Err(error);
+        }
+        self.ctx.host_upload_budget.finish()
+    }
+
     unsafe fn launch(
         &mut self,
         kernel: Self::Kernel,
@@ -1397,6 +1422,21 @@ impl CudaServer {
         mode: StreamErrorMode,
     ) -> Result<Command<'_>, ServerError> {
         self.command(stream_id, [].into_iter(), mode)
+    }
+
+    fn drain_host_uploads(&mut self) -> Result<(), ServerError> {
+        self.unsafe_set_current();
+        for stream in self.streams.iter_mut() {
+            if stream.capturing || !stream.capture_staging.is_empty() {
+                return Err(cubecl_runtime::memory_management::upload::error("cannot drain captured host uploads"));
+            }
+            if !stream.errors.is_empty() {
+                return Err(cubecl_runtime::memory_management::upload::error("cannot drain an unhealthy upload stream"));
+            }
+            stream.drop_queue.flush(|| Fence::new(stream.sys))?;
+            stream.drop_queue.flush(|| Fence::new(stream.sys))?;
+        }
+        Ok(())
     }
 
     fn unsafe_set_current(&self) {

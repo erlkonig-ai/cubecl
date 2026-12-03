@@ -97,6 +97,9 @@ pub struct ServerUtilities<Server: ComputeServer> {
     pub check_mode: BoundsCheckMode,
     /// A set containing the ids for which the inter-device communication has already been initialized.
     pub initialized_comms: RwLock<HashSet<CommunicationId>>,
+    /// Borrow upload inputs until the server admits their copies. Set only
+    /// before exposing a newly provisioned server; cleared after its drain.
+    pub bounded_host_uploads: core::sync::atomic::AtomicBool,
 }
 
 /// Defines how the memory layout is determined.
@@ -160,6 +163,7 @@ impl<S: ComputeServer> ServerUtilities<S> {
             layout_policy: allocator,
             check_mode: CubeClRuntimeConfig::get().compilation.check_mode,
             initialized_comms: RwLock::new(HashSet::default()),
+            bounded_host_uploads: core::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -577,6 +581,25 @@ where
 
     /// Writes the specified bytes into the buffers given
     fn write(&mut self, descriptors: Vec<(CopyDescriptor, Bytes)>, stream_id: StreamId);
+
+    /// Optional upload policy installed before this server is exposed.
+    /// The budget belongs to the serialized server, not to one client clone.
+    fn host_upload_budget(&mut self) -> Option<&mut crate::memory_management::upload::HostUploadBudget> {
+        None
+    }
+
+    /// Validate a borrowed batch before making any owned host copy.
+    fn prepare_host_upload(&mut self, bytes: usize, _stream_id: StreamId) -> Result<(), ServerError> {
+        if let Some(budget) = self.host_upload_budget() {
+            budget.admit(bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Drain all uploads before handing the device back; return admitted peak bytes.
+    fn finish_host_uploads(&mut self) -> Result<usize, ServerError> {
+        Err(crate::memory_management::upload::error("bounded host uploads are unsupported"))
+    }
 
     /// Wait for the completion of every task in the server.
     fn sync(&mut self, stream_id: StreamId) -> DynFut<Result<(), ServerError>>;

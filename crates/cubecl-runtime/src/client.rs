@@ -213,70 +213,108 @@ impl<R: Runtime> ComputeClient<R> {
     fn do_create_from_slices(
         &self,
         descriptors: Vec<MemoryLayoutDescriptor>,
-        data: Vec<Bytes>,
-    ) -> Result<Vec<MemoryLayout>, IoError> {
+        data: Vec<&[u8]>,
+    ) -> Result<Vec<MemoryLayout>, ServerError> {
+        if !self.utilities.bounded_host_uploads.load(core::sync::atomic::Ordering::Acquire) {
+            return self.enqueue_create(descriptors, data.into_iter().map(copied).collect());
+        }
         let stream_id = self.stream_id();
-        let (handle_base, layouts) = self.utilities.layout_policy.apply(stream_id, &descriptors);
-
-        let descriptors = descriptors
-            .into_iter()
-            .zip(layouts.iter())
-            .zip(data)
-            .map(|((desc, alloc), data)| {
-                (
-                    CopyDescriptor::new(
-                        alloc.memory.clone().binding(),
-                        desc.shape,
-                        alloc.strides.clone(),
-                        desc.elem_size,
-                    ),
-                    data,
-                )
-            })
-            .collect::<Vec<_>>();
-
-        let (size, memory) = (handle_base.size(), handle_base.memory);
-        self.device.submit(move |server| {
+        // Borrow until the server admits the batch. No owned copy sits in
+        // the producer queue while earlier CUDA transfers are incomplete.
+        self.device.submit_blocking(move |server| {
+            use crate::memory_management::upload::{copied_capacity, error};
+            let bytes = data.iter().try_fold(0usize, |total, input| {
+                total.checked_add(copied_capacity(input.len())?)
+                    .ok_or_else(|| error("host-upload batch size overflow"))
+            })?;
+            server.prepare_host_upload(bytes, stream_id)?;
+            let (handle_base, layouts) = self.utilities.layout_policy.apply(stream_id, &descriptors);
+            let descriptors = descriptors.into_iter().zip(layouts.iter()).zip(data)
+                .map(|((desc, alloc), data)| (CopyDescriptor::new(
+                    alloc.memory.clone().binding(), desc.shape, alloc.strides.clone(), desc.elem_size,
+                ), copied(data))).collect();
+            let (size, memory) = (handle_base.size(), handle_base.memory);
             server.initialize_memory(memory, size, stream_id);
             server.write(descriptors, stream_id);
-        });
-
-        Ok(layouts)
+            finish_upload_batch(server, stream_id)?;
+            Ok(layouts)
+        }).map_err(|_| crate::memory_management::upload::error("host-upload server is unavailable"))?
     }
 
     fn do_create(
         &self,
         descriptors: Vec<MemoryLayoutDescriptor>,
         mut data: Vec<Bytes>,
-    ) -> Result<Vec<MemoryLayout>, IoError> {
-        self.staging(data.iter_mut(), true);
+    ) -> Result<Vec<MemoryLayout>, ServerError> {
+        if !self.utilities.bounded_host_uploads.load(core::sync::atomic::Ordering::Acquire) {
+            self.staging(data.iter_mut(), true);
+            return self.enqueue_create(descriptors, data.into_iter()
+                .map(|data| Bytes::from_bytes_vec(data.to_vec())).collect());
+        }
+        let stream_id = self.stream_id();
+        self.device.submit_blocking(move |server| {
+            use crate::memory_management::upload::{copied_capacity, error};
+            let bounded = server.host_upload_budget().is_some_and(|budget| budget.is_active());
+            if bounded {
+                let bytes = data.iter().try_fold(0usize, |total, input| {
+                    let capacity = match input.property() {
+                        AllocationProperty::File => copied_capacity(input.len())?,
+                        _ => input.capacity(),
+                    };
+                    total.checked_add(capacity).ok_or_else(|| error("host-upload batch size overflow"))
+                })?;
+                server.prepare_host_upload(bytes, stream_id)?;
+                for input in &mut data {
+                    if matches!(input.property(), AllocationProperty::File) {
+                        *input = copied(input);
+                    }
+                }
+            } else {
+                // Preserve the ordinary staging policy outside the explicit phase.
+                let sizes: Vec<_> = data.iter().filter(|b| matches!(b.property(), AllocationProperty::File))
+                    .map(|b| b.len()).collect();
+                if !sizes.is_empty() {
+                    if let Ok(staging) = server.staging(&sizes, stream_id) {
+                        for (input, mut staging) in data.iter_mut()
+                            .filter(|b| matches!(b.property(), AllocationProperty::File)).zip(staging) {
+                            input.copy_into(&mut staging);
+                            *input = staging;
+                        }
+                    }
+                }
+            }
+            let (handle_base, layouts) = self.utilities.layout_policy.apply(stream_id, &descriptors);
+            let descriptors = descriptors.into_iter().zip(layouts.iter()).zip(data)
+                .map(|((desc, layout), data)| (CopyDescriptor::new(
+                    layout.memory.clone().binding(), desc.shape, layout.strides.clone(), desc.elem_size,
+                ), if bounded { data } else { Bytes::from_bytes_vec(data.to_vec()) })).collect();
+            let (size, memory) = (handle_base.size(), handle_base.memory);
+            server.initialize_memory(memory, size, stream_id);
+            server.write(descriptors, stream_id);
+            finish_upload_batch(server, stream_id)?;
+            Ok(layouts)
+        }).map_err(|_| crate::memory_management::upload::error("host-upload server is unavailable"))?
+    }
 
+    // The existing asynchronous path for an unprovisioned device. Bounded
+    // mode is installed before the server is exposed, never enabled later,
+    // so an ordinary copy cannot race into the start of a bounded phase.
+    fn enqueue_create(
+        &self,
+        descriptors: Vec<MemoryLayoutDescriptor>,
+        data: Vec<Bytes>,
+    ) -> Result<Vec<MemoryLayout>, ServerError> {
         let stream_id = self.stream_id();
         let (handle_base, layouts) = self.utilities.layout_policy.apply(stream_id, &descriptors);
-
-        let descriptors = descriptors
-            .into_iter()
-            .zip(layouts.iter())
-            .zip(data)
-            .map(|((desc, layout), data)| {
-                (
-                    CopyDescriptor::new(
-                        layout.memory.clone().binding(),
-                        desc.shape,
-                        layout.strides.clone(),
-                        desc.elem_size,
-                    ),
-                    Bytes::from_bytes_vec(data.to_vec()),
-                )
-            })
-            .collect::<Vec<_>>();
-
+        let descriptors = descriptors.into_iter().zip(layouts.iter()).zip(data)
+            .map(|((desc, layout), data)| (CopyDescriptor::new(
+                layout.memory.clone().binding(), desc.shape, layout.strides.clone(), desc.elem_size,
+            ), data)).collect();
         let (size, memory) = (handle_base.size(), handle_base.memory);
         self.device.submit(move |server| {
             server.initialize_memory(memory, size, stream_id);
             server.write(descriptors, stream_id);
         });
-
         Ok(layouts)
     }
 
@@ -294,7 +332,7 @@ impl<R: Runtime> ComputeClient<R> {
                 shape,
                 1,
             )],
-            vec![copied(slice)],
+            vec![slice],
         )
         .unwrap()
         .remove(0)
@@ -388,7 +426,7 @@ impl<R: Runtime> ComputeClient<R> {
                 shape,
                 elem_size,
             )],
-            vec![copied(slice)],
+            vec![slice],
         )
         .unwrap()
         .remove(0)
@@ -434,7 +472,7 @@ impl<R: Runtime> ComputeClient<R> {
         let mut data = Vec::with_capacity(descriptors.len());
         let mut descriptors_ = Vec::with_capacity(descriptors.len());
         for (a, b) in descriptors {
-            data.push(copied(b));
+            data.push(b);
             descriptors_.push(a);
         }
 
@@ -1014,6 +1052,27 @@ impl<R: Runtime> ComputeClient<R> {
             .unwrap()
     }
 
+    /// Finish an explicitly provisioned bounded host-upload loading phase.
+    ///
+    /// Admission precedes CubeCL's slice/file copies. Uploads are serialized
+    /// by the server and completed before another batch copies. The bound is
+    /// shared by all clients for that server. Oversized batches are refused,
+    /// not divided or silently admitted. The device allocator is unchanged.
+    ///
+    /// The caller still budgets its input buffers, mapped files, decoded
+    /// tensors, allocator overhead and any pre-existing pinned cache. This
+    /// phase cannot be enabled on an existing device or used during graph capture. A failed drain
+    /// leaves the scope active and refuses more uploads; it never recycles
+    /// memory whose completion is unknown. A panic also leaves the scope
+    /// active. Only successful handoff restores ordinary asynchronous uploads.
+    /// The caller must have finished submitting the model's loading work.
+    pub fn finish_bounded_host_uploads(&self) -> Result<usize, ServerError> {
+        let peak = self.device.submit_blocking(|server| server.finish_host_uploads())
+            .map_err(|_| crate::memory_management::upload::error("host-upload server is unavailable"))??;
+        self.utilities.bounded_host_uploads.store(false, core::sync::atomic::Ordering::Release);
+        Ok(peak)
+    }
+
     /// Wait for the completion of every task in the server.
     pub fn sync(&self) -> DynFut<Result<(), ServerError>> {
         let stream_id = self.stream_id();
@@ -1271,10 +1330,21 @@ impl<R: Runtime> ComputeClient<R> {
 ///
 /// [`Bytes::from_bytes_vec`] over `slice.to_vec()` copies twice: a `Vec<u8>` is
 /// aligned to one byte, and `from_bytes_vec` moves it to an aligned buffer.
-fn copied(slice: &[u8]) -> Bytes {
+pub(crate) fn copied(slice: &[u8]) -> Bytes {
     let mut bytes = Bytes::from_elems(Vec::<u8>::new());
     bytes.extend_from_byte_slice(slice);
     bytes
+}
+
+fn finish_upload_batch<S: ComputeServer>(server: &mut S, stream: StreamId) -> Result<(), ServerError> {
+    if !server.host_upload_budget().is_some_and(|budget| budget.is_active()) {
+        return Ok(());
+    }
+    let result = server.flush(stream).and_then(|()| server.flush(stream));
+    if result.is_err() {
+        server.host_upload_budget().expect("bounded above").fail();
+    }
+    result
 }
 
 #[cfg(test)]

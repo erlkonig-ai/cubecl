@@ -34,6 +34,7 @@ use cubecl_common::cache::CacheOption;
 
 #[derive(Debug)]
 pub(crate) struct CudaContext {
+    pub host_upload_budget: cubecl_runtime::memory_management::upload::HostUploadBudget,
     pub context: *mut CUctx_st,
     pub module_names: HashMap<KernelId, CompiledKernel>,
     ptx_cache: Option<CompilationCache<StableHash, PtxCacheEntry>>,
@@ -105,6 +106,7 @@ impl CudaContext {
         arch: CudaArchitecture,
     ) -> Self {
         Self {
+            host_upload_budget: Default::default(),
             context,
             module_names: HashMap::new(),
             ptx_cache: {

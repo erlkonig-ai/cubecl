@@ -5,10 +5,12 @@ extern crate alloc;
 mod compute;
 mod device;
 mod memory_pool;
+mod host_upload;
 mod runtime;
 
 pub use device::*;
 pub use memory_pool::BoundedDevicePool;
+pub use host_upload::configure_bounded_host_uploads;
 pub use runtime::*;
 pub use compute::host_stall_trace::{
     HostOperationCounters, HostOperationSnapshot, host_operation_snapshot,
