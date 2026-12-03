@@ -21,6 +21,9 @@ static CONFIGURATION: Mutex<Configuration> = Mutex::new(Configuration {
 /// submission. It cannot retrofit a device that may already have queued copies.
 /// Input tensors/mappings, driver overhead and existing caches remain the
 /// caller's budget. A batch larger than the limit is refused before copying.
+/// Installation is not undone by a successful handoff or a failed model bind.
+/// A new bounded model owner therefore needs a fresh process. Resident session
+/// restarts over the already-bound model do not install a new policy.
 pub fn configure_bounded_host_uploads(limit: NonZeroUsize) -> Result<(), std::io::Error> {
     let mut config = CONFIGURATION
         .lock()
