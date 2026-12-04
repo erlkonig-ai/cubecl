@@ -243,7 +243,7 @@ fn cast_to_fp8<D: Dialect>(
 
         write!(
             f,
-            "__nv_cvt_{in_ty}_to_{out_ty}({in_value}, __NV_NOSAT, __NV_{interpretation})",
+            "__nv_cvt_{in_ty}_to_{out_ty}({in_value}, __NV_SATFINITE, __NV_{interpretation})",
         )
     })
 }

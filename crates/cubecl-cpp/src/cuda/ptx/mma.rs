@@ -280,11 +280,16 @@ pub fn ldmatrix_template<D: Dialect>(elem: Elem<D>, factor: u32, transpose: bool
 
     let is_transposed = if transpose { "_trans" } else { "" };
     let transposed_arg = if transpose { ".trans" } else { "" };
-    let num = format!("x{factor}");
-
-    let ty = match elem.size() {
-        2 => "b16",
-        1 => "b8",
+    let (shape, num, ty) = match (elem.size(), transpose) {
+        (2, _) => ("m8n8", format!("x{factor}"), "b16"),
+        (1, false) => ("m8n8", format!("x{factor}"), "b16"),
+        (1, true) => {
+            assert!(
+                factor == 2 || factor == 4,
+                "transposed 8-bit ldmatrix requires factor 2 (x1) or 4 (x2), got {factor}"
+            );
+            ("m16n16", format!("x{}", factor / 2), "b8")
+        }
         _ => unreachable!(),
     };
 
@@ -293,7 +298,7 @@ pub fn ldmatrix_template<D: Dialect>(elem: Elem<D>, factor: u32, transpose: bool
 inline __device__ void
 __ldmatrix_m{width}n8_{elem}_{factor}x{is_transposed}({args}) {{
   uint32 addr = static_cast<uint32>(__cvta_generic_to_shared(row_addr));
-  asm volatile("ldmatrix.sync.aligned.m8n{width}.{num}{transposed_arg}.shared::cta.{ty}"
+  asm volatile("ldmatrix.sync.aligned.{shape}.{num}{transposed_arg}.shared::cta.{ty}"
                " {placeholders_regs}, {placeholder_addr};"
                : {params_regs}
                : {param_addr});

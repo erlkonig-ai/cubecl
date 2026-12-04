@@ -35,7 +35,7 @@ fn scalar_integer_zero_broadcasts_to_packed_fp8() {
                 .expect("integer conversion must use a BF16 scalar temporary");
             assert!(temporary.ends_with("= __nv_bfloat16(int32(0));"), "{code}");
             let name = temporary.split_whitespace().nth(1).unwrap();
-            let expected = format!("__nv_cvt_bfloat16raw2_to_fp8x2(__nv_bfloat162 {{ {name}, {name} }}, __NV_NOSAT, __NV_{kind:?})");
+            let expected = format!("__nv_cvt_bfloat16raw2_to_fp8x2(__nv_bfloat162 {{ {name}, {name} }}, __NV_SATFINITE, __NV_{kind:?})");
             let lines = conversion_lines(&code);
             assert_eq!(lines.len(), width / 2, "{code}");
             assert!(lines.iter().all(|line| line.contains(&expected)), "{code}");
@@ -56,7 +56,7 @@ fn scalar_half_sources_broadcast_without_changing_value_or_policy() {
             for kind in [FP8Kind::E4M3, FP8Kind::E5M2] {
                 for width in [2, 4, 16] {
                     let code = render(named(elem, 1, name), width, kind);
-                    let expected = format!("__nv_cvt_{intrinsic}_to_fp8x2({pair} {{ {name}, {name} }}, __NV_NOSAT, __NV_{kind:?})");
+                    let expected = format!("__nv_cvt_{intrinsic}_to_fp8x2({pair} {{ {name}, {name} }}, __NV_SATFINITE, __NV_{kind:?})");
                     let lines = conversion_lines(&code);
                     assert_eq!(lines.len(), width / 2, "{code}");
                     assert!(lines.iter().all(|line| line.contains(&expected)), "{code}");
@@ -84,7 +84,7 @@ fn already_vector_half_sources_keep_pair_order() {
                     } else {
                         format!("(reinterpret_cast<{pair}_{} &>(l_mut_1)).i_{i}", width / 2)
                     };
-                    let expected = format!("__nv_cvt_{intrinsic}_to_fp8x2({value}, __NV_NOSAT, __NV_{kind:?})");
+                    let expected = format!("__nv_cvt_{intrinsic}_to_fp8x2({value}, __NV_SATFINITE, __NV_{kind:?})");
                     assert!(line.contains(&expected), "{code}");
                 }
                 assert!(!code.contains(&format!("{pair} {{")), "must not repack existing pairs: {code}");
@@ -108,7 +108,7 @@ fn f32_sources_keep_broadcast_and_adjacent_lane_order() {
                     } else {
                         format!("float2 {{ l_mut_1.i_{}, l_mut_1.i_{} }}", 2 * i, 2 * i + 1)
                     };
-                    let expected = format!("__nv_cvt_float2_to_fp8x2({value}, __NV_NOSAT, __NV_{kind:?})");
+                    let expected = format!("__nv_cvt_float2_to_fp8x2({value}, __NV_SATFINITE, __NV_{kind:?})");
                     assert!(line.contains(&expected), "{code}");
                 }
             }
@@ -127,7 +127,7 @@ fn scalar_fp8_conversions_stay_scalar() {
             let lines = conversion_lines(&code);
             assert_eq!(lines.len(), 1, "{code}");
             assert!(lines[0].contains(&format!("__nv_cvt_{intrinsic}_to_fp8(")), "{code}");
-            assert!(lines[0].contains(&format!(", __NV_NOSAT, __NV_{kind:?})")), "{code}");
+            assert!(lines[0].contains(&format!(", __NV_SATFINITE, __NV_{kind:?})")), "{code}");
             assert!(!code.contains("fp8x2") && !code.contains("__half2") && !code.contains("__nv_bfloat162"), "{code}");
         }
     }
