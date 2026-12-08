@@ -11,11 +11,36 @@ pub(crate) static REQUIRE_ASYNC: AtomicBool = AtomicBool::new(false);
 
 /// A bounded CUDA pool for device zero. Install before constructing any
 /// CubeCL device and keep it through the last tensor allocated from it.
+///
+/// Installing also retains device zero's primary context and holds it until
+/// drop, so a dedicated owner has its CUDA context before any large host work
+/// (mapping and reading weights) instead of creating it at the first CubeCL
+/// client, when page cache may have taken the room it needs. CubeCL's client
+/// retains the same context; the references nest.
 pub struct BoundedDevicePool {
     device: sys::CUdevice,
     pool: sys::CUmemoryPool,
     previous: sys::CUmemoryPool,
     _owner: MutexGuard<'static, ()>,
+    // Declared after the pool handles: released once `drop` has put the
+    // earlier pool back, and on every early return from `install`.
+    _context: PrimaryContext,
+}
+
+struct PrimaryContext(sys::CUdevice);
+
+impl PrimaryContext {
+    fn retain(device: sys::CUdevice) -> Result<Self, DriverError> {
+        // The driver returned this device.
+        unsafe { result::primary_ctx::retain(device)? };
+        Ok(Self(device))
+    }
+}
+
+impl Drop for PrimaryContext {
+    fn drop(&mut self) {
+        let _ = unsafe { result::primary_ctx::release(self.0) };
+    }
 }
 
 impl BoundedDevicePool {
@@ -35,6 +60,7 @@ impl BoundedDevicePool {
             .map_err(|_| std::io::Error::other("a bounded CUDA pool is already active"))?;
         result::init()?;
         let device = result::device::get(0)?;
+        let context = PrimaryContext::retain(device)?;
         // CUDA requires the reserved bytes and unspecified fields to be zero.
         let mut props: sys::CUmemPoolProps = unsafe { std::mem::zeroed() };
         props.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -61,6 +87,7 @@ impl BoundedDevicePool {
             pool,
             previous,
             _owner: owner,
+            _context: context,
         })
     }
 
