@@ -31,8 +31,14 @@ struct PrimaryContext(sys::CUdevice);
 
 impl PrimaryContext {
     fn retain(device: sys::CUdevice) -> Result<Self, DriverError> {
-        // The driver returned this device.
-        unsafe { result::primary_ctx::retain(device)? };
+        // On GB10 a first retain can report OOM while an immediate second
+        // succeeds. Retry only that call, before we own a reference or pool.
+        // SAFETY: the driver returned this device. Drop balances one success.
+        let retain = || unsafe { result::primary_ctx::retain(device) };
+        match retain() {
+            Err(DriverError(sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY)) => retain(),
+            result => result,
+        }?;
         Ok(Self(device))
     }
 }
