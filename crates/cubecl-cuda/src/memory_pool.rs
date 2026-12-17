@@ -43,6 +43,24 @@ impl Drop for PrimaryContext {
     }
 }
 
+#[cfg(cuda_12020)]
+#[derive(Debug)]
+struct InstallError(&'static str, DriverError);
+
+#[cfg(cuda_12020)]
+impl std::fmt::Display for InstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} failed while installing the CUDA pool", self.0)
+    }
+}
+
+#[cfg(cuda_12020)]
+impl std::error::Error for InstallError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.1)
+    }
+}
+
 impl BoundedDevicePool {
     #[cfg(not(cuda_12020))]
     pub fn install(_limit: NonZeroU64) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
@@ -58,9 +76,10 @@ impl BoundedDevicePool {
         let owner = POOL_OWNER
             .try_lock()
             .map_err(|_| std::io::Error::other("a bounded CUDA pool is already active"))?;
-        result::init()?;
-        let device = result::device::get(0)?;
-        let context = PrimaryContext::retain(device)?;
+        result::init().map_err(|e| InstallError("cuInit", e))?;
+        let device = result::device::get(0).map_err(|e| InstallError("cuDeviceGet", e))?;
+        let context = PrimaryContext::retain(device)
+            .map_err(|e| InstallError("cuDevicePrimaryCtxRetain", e))?;
         // CUDA requires the reserved bytes and unspecified fields to be zero.
         let mut props: sys::CUmemPoolProps = unsafe { std::mem::zeroed() };
         props.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -75,11 +94,13 @@ impl BoundedDevicePool {
         }
         props.maxSize = usize::try_from(limit.get())?;
         // The driver returned this device and created both pool handles.
-        let previous = unsafe { result::device::get_mem_pool(device)? };
-        let pool = unsafe { result::mem_pool::create(&props)? };
+        let previous = unsafe { result::device::get_mem_pool(device) }
+            .map_err(|e| InstallError("cuDeviceGetMemPool", e))?;
+        let pool = unsafe { result::mem_pool::create(&props) }
+            .map_err(|e| InstallError("cuMemPoolCreate", e))?;
         if let Err(error) = unsafe { result::device::set_mem_pool(device, pool) } {
             let _ = unsafe { result::mem_pool::destroy(pool) };
-            return Err(error.into());
+            return Err(InstallError("cuDeviceSetMemPool", error).into());
         }
         REQUIRE_ASYNC.store(true, Ordering::Release);
         Ok(Self {
